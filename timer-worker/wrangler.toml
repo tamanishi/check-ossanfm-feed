@@ -1,0 +1,16 @@
+name = "ossanfm-feed-timer"
+main = "src/index.js"
+compatibility_date = "2026-12-19"
+workers_dev = false
+
+# Cron Triggers run in UTC, and the weekday field is 1 = Sunday.
+# Friday 11:55-13:05 JST = Friday 02:55-04:05 UTC, every minute.
+[triggers]
+crons = [
+  "55-59 2 * * FRI",
+  "* 3 * * FRI",
+  "0-5 4 * * FRI",
+]
+
+[observability]
+enabled = true

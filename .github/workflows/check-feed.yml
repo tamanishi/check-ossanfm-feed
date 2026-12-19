@@ -1,31 +1,53 @@
 name: check feed
 
 on:
+  # Safety net only. The regular timer is the Cloudflare Cron Trigger
+  # in timer-worker/ (Fri 11:55-13:05 JST, every minute), which calls
+  # workflow_dispatch. These two runs catch the episode later in the
+  # afternoon if that timer ever fails. Times are UTC (13:00 / 15:00 JST).
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "0 4 * * 5"
+    - cron: "0 6 * * 5"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Regenerate and upload Parquet even if the feed is unchanged"
+        type: boolean
+        default: false
+      r2_prefix:
+        description: "R2 key prefix. Production is ossanfm/, use ossanfm-test/ for test runs"
+        type: string
+        default: "ossanfm/"
+
+concurrency:
+  group: check-ossanfm-feed
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   check-feed:
     runs-on: ubuntu-latest
-    name: check, generate & commit
+    name: check, generate & upload
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: "check rss"
         id: "check"
-        uses: tamanishi/check-ossanfm-feed@v0.1
+        uses: ./
       - name: "update d1"
-        if: steps.check.outputs.result == 'updated'
+        # Production only: test runs on a branch must not touch D1.
+        if: github.ref == 'refs/heads/main' && (steps.check.outputs.result == 'updated' || inputs.force)
         run: |
-          curl -v https://ossanfm-shownotes.tamanishi.workers.dev
+          curl -fsS https://ossanfm-shownotes.tamanishi.workers.dev
       - name: download custom sling cli
-        if: steps.check.outputs.result == 'updated'
+        if: steps.check.outputs.result == 'updated' || inputs.force
         run: |
-          curl -L -o sling https://sling-cli.tamanishi.net/sling
+          curl -fsSL -o sling https://sling-cli.tamanishi.net/sling
           chmod +x sling
           sudo mv sling /usr/local/bin/
       - name: export D1 to parquet using sling
-        if: steps.check.outputs.result == 'updated'
+        if: steps.check.outputs.result == 'updated' || inputs.force
         env:
             D1_CONNECTION: ${{ secrets.D1_CONNECTION }}
             D1_TABLES: "Episodes Shownotes"
@@ -35,21 +57,41 @@ jobs:
             echo "Exporting table: $table"
             sling run --src-conn "$D1_CONNECTION" --src-stream "$table" --tgt-object "file://${table}.parquet" --debug
           done
-      - name: "commit rss, parquet"
-        if: steps.check.outputs.result == 'updated'
+      - name: "upload parquet to R2"
+        if: steps.check.outputs.result == 'updated' || inputs.force
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # inputs are empty on schedule events, so fall back here.
+          R2_PREFIX: ${{ inputs.r2_prefix || 'ossanfm/' }}
+        run: |
+          for table in Episodes Shownotes
+          do
+            npx --yes wrangler@4 r2 object put "duckdb-assets/${R2_PREFIX}${table}.parquet" \
+              --file "${table}.parquet" \
+              --content-type "application/octet-stream" \
+              --cache-control "public, max-age=300" \
+              --remote
+          done
+      - name: "commit rss"
+        if: github.ref == 'refs/heads/main' && steps.check.outputs.result == 'updated'
         run: |
           git add ./rss.xml
-          git add ./Episodes.parquet
-          git add ./Shownotes.parquet
           git config user.name "Masayuki Sunahara"
           git config user.email tamanishi@gmail.com
           git commit -m "update episodes"
           git push origin main
       - name: notify success
-        if: ${{ success() && steps.check.outputs.result == 'updated' }}
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.check.outputs.result == 'updated' }}
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
         run: |
-          curl -X POST -H "Content-Type: application/json" -H 'Authorization: Bearer ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}' -d '{ "to": "${{ secrets.LINE_USER_ID }}", "messages":[{ "type":"text", "text":"${{ github.repository }} succeeded" }]}' https://api.line.me/v2/bot/message/push
+          curl -fsS -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $LINE_CHANNEL_ACCESS_TOKEN" -d "{ \"to\": \"$LINE_USER_ID\", \"messages\":[{ \"type\":\"text\", \"text\":\"${{ github.repository }} succeeded\" }]}" https://api.line.me/v2/bot/message/push
       - name: notify fail
-        if: ${{ failure() }}
+        if: ${{ failure() && github.ref == 'refs/heads/main' }}
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
         run: |
-          curl -X POST -H "Content-Type: application/json" -H 'Authorization: Bearer ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}' -d '{ "to": "${{ secrets.LINE_USER_ID }}", "messages":[{ "type":"text", "text":"${{ github.repository }} failed" }]}' https://api.line.me/v2/bot/message/push
+          curl -fsS -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $LINE_CHANNEL_ACCESS_TOKEN" -d "{ \"to\": \"$LINE_USER_ID\", \"messages\":[{ \"type\":\"text\", \"text\":\"${{ github.repository }} failed\" }]}" https://api.line.me/v2/bot/message/push
