@@ -31,7 +31,13 @@ jobs:
     runs-on: ubuntu-latest
     name: check, generate & upload
     steps:
+      # Check out the latest tip of the branch, not the SHA pinned at
+      # dispatch time. The timer dispatches every minute and runs queue
+      # behind the concurrency group, so a queued run would otherwise
+      # see a stale rss.xml, redo the whole update, and fail to push.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
       - name: "check rss"
         id: "check"
         uses: ./
@@ -74,15 +80,28 @@ jobs:
               --remote
           done
       - name: "commit rss"
+        id: commit
         if: github.ref == 'refs/heads/main' && steps.check.outputs.result == 'updated'
         run: |
+          # Safety net for a duplicate run: if another run already pushed
+          # the same rss.xml, there is nothing to do and it is not a failure.
+          git fetch origin main
+          if git diff --quiet origin/main -- rss.xml; then
+            echo "rss.xml is already up to date on origin/main; skipping push"
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git add ./rss.xml
           git config user.name "Masayuki Sunahara"
           git config user.email tamanishi@gmail.com
           git commit -m "update episodes"
+          git pull --rebase origin main
           git push origin main
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
       - name: notify success
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.check.outputs.result == 'updated' }}
+        # Only the run that actually pushed notifies, so a duplicate run
+        # that skipped the push does not send a second success message.
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.commit.outputs.pushed == 'true' }}
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
